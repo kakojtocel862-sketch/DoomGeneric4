@@ -1,0 +1,93 @@
+name: Build Doom PS4 pkg
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  pkg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld python3 gcc libicu-dev curl unzip
+
+      # Freedoom is BSD-licensed; the WADs are downloaded here instead of living in the repo.
+      # If you commit assets/freedoom1.wad, freedoom2.wad, freedm.wad yourself, this step is skipped.
+      - name: Fetch Freedoom WADs
+        run: |
+          set -e
+          mkdir -p assets /tmp/fd
+          if [ ! -f assets/freedoom1.wad ] || [ ! -f assets/freedoom2.wad ] || [ ! -f assets/freedm.wad ]; then
+            V=0.13.0
+            B=https://github.com/freedoom/freedoom/releases/download/v$V
+            curl -fsSL -o /tmp/fd/freedoom.zip $B/freedoom-$V.zip
+            curl -fsSL -o /tmp/fd/freedm.zip   $B/freedm-$V.zip
+            unzip -q -j -o /tmp/fd/freedoom.zip '*/freedoom1.wad' '*/freedoom2.wad' '*/COPYING.txt' '*/CREDITS.txt' -d assets
+            unzip -q -j -o /tmp/fd/freedm.zip   '*/freedm.wad' -d assets
+          fi
+          ls -l assets
+
+      - name: Run tests (input mapping, SFO patcher, real engine headless on the runner)
+        run: make test
+
+      - name: Download OpenOrbis PS4 Toolchain (latest release, Linux archive)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release view --repo OpenOrbis/OpenOrbis-PS4-Toolchain --json tagName,assets \
+            --jq '.tagName, (.assets[] | "\(.name)  \(.size)")'
+          # берём архив, в имени которого есть linux; если такого нет — первый zip/tar.gz
+          NAME=$(gh release view --repo OpenOrbis/OpenOrbis-PS4-Toolchain --json assets \
+            --jq '[.assets[].name | select(test("linux";"i"))][0] // [.assets[].name | select(test("\\.(zip|tar\\.gz)$"))][0]')
+          echo "using asset: $NAME"
+          gh release download --repo OpenOrbis/OpenOrbis-PS4-Toolchain --pattern "$NAME" --dir /tmp/oo
+          mkdir -p "$HOME/oo" && cd /tmp/oo
+          case "$NAME" in *.zip) unzip -q "$NAME" -d "$HOME/oo";; *) tar -xzf "$NAME" -C "$HOME/oo";; esac
+          # корень тулчейна — каталог, где лежит link.x
+          ROOT=$(dirname "$(find "$HOME/oo" -name link.x | head -n1)")
+          echo "OO_PS4_TOOLCHAIN=$ROOT" >> "$GITHUB_ENV"
+          echo "toolchain root: $ROOT"
+          chmod -R +x "$ROOT/bin" || true
+          ls "$ROOT" "$ROOT/bin" "$ROOT/bin/linux" || true
+
+      # PkgTool.Core (старый .NET) ищет OpenSSL 1.1, а на раннере только 3.x — ставим libssl1.1 из архива Ubuntu 20.04
+      - name: Install libssl1.1 for PkgTool
+        run: |
+          set -e
+          for v in 2.24 2.23 2.22 2.21 2.20 2.19; do
+            f=libssl1.1_1.1.1f-1ubuntu${v}_amd64.deb
+            if curl -fsSL -o /tmp/libssl1.1.deb "https://security.ubuntu.com/ubuntu/pool/main/o/openssl/$f"; then
+              echo "got $f"; break
+            fi
+          done
+          test -s /tmp/libssl1.1.deb
+          sudo dpkg -i /tmp/libssl1.1.deb
+          ldconfig -p | grep libssl
+
+      - name: Build pkg
+        env:
+          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"   # PkgTool (.NET) без ICU на раннере
+        run: make pkg
+
+      - name: Where is the pkg? (diagnostics)
+        if: always()
+        run: |
+          echo "--- *.pkg files:"; find . "$HOME/oo" -name '*.pkg' 2>/dev/null || true
+          echo "--- build dir:"; ls -la build build/pkg 2>/dev/null || true
+          echo "--- libssl:"; ldconfig -p | grep -i libssl || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: doom-ps4
+          path: |
+            build/*.pkg
+            build/eboot.bin
+            build/pkg/pkg.gp4
+          if-no-files-found: warn
